@@ -19,6 +19,8 @@ import {
   extractText,
 } from "./extract.js";
 import { downloadInboundMedia } from "./media.js";
+import { downloadMediaById } from "./download-media-by-id.js";
+import { clearMessageStore, getMessageStore } from "./message-store.js";
 import { createWebSendApi } from "./send-api.js";
 import type { WebInboundMessage, WebListenerCloseReason } from "./types.js";
 
@@ -34,14 +36,33 @@ export async function monitorWebInbox(options: {
   debounceMs?: number;
   /** Optional debounce gating predicate. */
   shouldDebounce?: (msg: WebInboundMessage) => boolean;
+  /** Sync full message history on connection (default: false). */
+  syncFullHistory?: boolean;
 }) {
   const inboundLogger = getChildLogger({ module: "web-inbound" });
   const inboundConsoleLog = createSubsystemLogger("gateway/channels/whatsapp").child("inbound");
   const sock = await createWaSocket(false, options.verbose, {
     authDir: options.authDir,
+    syncFullHistory: options.syncFullHistory,
   });
   await waitForWaConnection(sock);
   const connectedAtMs = Date.now();
+  
+  // Log syncFullHistory status and message store state after connection
+  if (options.syncFullHistory) {
+    inboundConsoleLog.info("WhatsApp connected with syncFullHistory=true - history sync in progress");
+    // Give Baileys a moment to start syncing, then log store state
+    setTimeout(() => {
+      const store = getMessageStore();
+      const totalMessages = store.getAllMessages().length;
+      const chatCount = store.getAllChats().length;
+      inboundConsoleLog.info(
+        `Message store after sync: ${totalMessages} messages across ${chatCount} chats`,
+      );
+    }, 5000);
+  } else {
+    inboundConsoleLog.info("WhatsApp connected with syncFullHistory=false - only new messages will be stored");
+  }
 
   let onCloseResolve: ((reason: WebListenerCloseReason) => void) | null = null;
   const onClose = new Promise<WebListenerCloseReason>((resolve) => {
@@ -155,6 +176,8 @@ export async function monitorWebInbox(options: {
     if (upsert.type !== "notify" && upsert.type !== "append") {
       return;
     }
+    const messageStore = getMessageStore(options.accountId);
+    
     for (const msg of upsert.messages ?? []) {
       recordChannelActivity({
         channel: "whatsapp",
@@ -168,6 +191,14 @@ export async function monitorWebInbox(options: {
       }
       if (remoteJid.endsWith("@status") || remoteJid.endsWith("@broadcast")) {
         continue;
+      }
+
+      // Store the message for later retrieval
+      if (id) {
+        messageStore.store(remoteJid, id, msg as proto.IWebMessageInfo);
+        if (shouldLogVerbose()) {
+          logVerbose(`Stored message ${id} from ${remoteJid} in message store`);
+        }
       }
 
       const group = isJidGroup(remoteJid) === true;
@@ -393,6 +424,8 @@ export async function monitorWebInbox(options: {
           ev.removeListener("connection.update", connectionUpdateHandler);
         }
         sock.ws?.close();
+        // Clear the message store for this account
+        clearMessageStore(options.accountId);
       } catch (err) {
         logVerbose(`Socket close failed: ${String(err)}`);
       }
@@ -400,6 +433,13 @@ export async function monitorWebInbox(options: {
     onClose,
     signalClose: (reason?: WebListenerCloseReason) => {
       resolveClose(reason ?? { status: undefined, isLoggedOut: false, error: "closed" });
+    },
+    downloadMedia: async (chatJid: string, messageId: string) => {
+      return await downloadMediaById(chatJid, messageId, options.accountId, sock);
+    },
+    fetchHistory: async (chatJid: string, limit?: number) => {
+      const { fetchAndStoreHistory } = await import("../fetch-history.js");
+      return await fetchAndStoreHistory(chatJid, options.accountId, sock, { limit });
     },
     // IPC surface (sendMessage/sendPoll/sendReaction/sendComposingTo)
     ...sendApi,
