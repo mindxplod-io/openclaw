@@ -46,6 +46,7 @@ export function createSessionsSpawnTool(opts?: {
       const cleanup =
         params.cleanup === "keep" || params.cleanup === "delete" ? params.cleanup : "keep";
       // Back-compat: older callers used timeoutSeconds for this tool.
+      // Omitted timeout inherits the configured agent default (explicit 0 keeps no-timeout behavior).
       const timeoutSecondsCandidate =
         typeof params.runTimeoutSeconds === "number"
           ? params.runTimeoutSeconds
